@@ -1,9 +1,9 @@
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
 
-use crate::app::{App, InputMode};
+use crate::session::{InputMode, WorkspaceSession};
 
-pub fn render(frame: &mut Frame, app: &App, area: Rect) {
+pub fn render(frame: &mut Frame, app: &WorkspaceSession, area: Rect) {
     let theme = app.theme();
     let key = Style::default().fg(theme.statusbar_key);
     let label = Style::default().fg(theme.statusbar_label);

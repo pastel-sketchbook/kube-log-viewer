@@ -2,76 +2,22 @@ use anyhow::{Context as _, Result};
 use futures::AsyncBufReadExt;
 use futures::StreamExt;
 use k8s_openapi::api::core::v1::Pod;
+use kube::Client;
 use kube::api::{Api, LogParams};
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, info, instrument, warn};
 
 use super::create_client;
+pub use crate::cluster::{LogStreamConfig, LogStreamItem};
 
-/// A single item yielded by a log stream.
-#[derive(Debug, Clone)]
-pub enum LogStreamItem {
-    /// A non-empty log line from the pod.
-    Line(String),
-    /// A stream-level error (e.g. I/O failure mid-stream).
-    Error(String),
-}
-
-/// Configuration for a log stream request.
-///
-/// Controls the K8s `LogParams` sent to the API server so callers can
-/// choose between follow (TUI) and batch (CLI) modes.
-#[derive(Debug, Clone)]
-pub struct LogStreamConfig {
-    /// Whether to keep the connection open for new lines (`true` for TUI /
-    /// CLI follow mode, `false` for CLI batch mode).
-    pub follow: bool,
-
-    /// Number of most-recent lines to return from the API server.
-    /// `None` means no limit (the API default).
-    pub tail_lines: Option<i64>,
-
-    /// Only return log lines newer than this many seconds ago.
-    /// Server-side filtering — avoids downloading the full log history.
-    pub since_seconds: Option<i64>,
-
-    /// Prepend a K8s-generated RFC 3339 timestamp to each log line.
-    pub timestamps: bool,
-}
-
-impl Default for LogStreamConfig {
-    /// TUI default: follow mode, last 500 lines, timestamps enabled.
-    ///
-    /// 500 provides a larger buffer so that client-side filtering (e.g.
-    /// hiding health-check lines) still leaves meaningful content visible.
-    /// With 100 lines, pods that emit frequent health checks could fill the
-    /// entire tail window, leaving the user with an empty display after
-    /// filtering.
-    fn default() -> Self {
-        Self {
-            follow: true,
-            tail_lines: Some(500),
-            since_seconds: None,
-            timestamps: true,
-        }
-    }
-}
-
-/// Connect to a pod and return a stream of log items.
-///
-/// The returned stream yields [`LogStreamItem::Line`] for each log line and
-/// [`LogStreamItem::Error`] if the underlying byte stream encounters an error.
-/// The stream ends (returns `None`) when the pod terminates, the K8s API
-/// closes the connection, or `cancel_rx` fires.
-///
-/// Setup errors (bad context, unreachable API server, etc.) are returned as
-/// `Err(...)` before any stream item is produced.
+/// Connect to a pod using an existing client and return a stream of log items.
 #[instrument(
-    skip(cancel_rx, config),
+    skip(client, cancel_rx, config),
     fields(context, namespace, pod_name, container)
 )]
-pub async fn stream_logs(
+pub(crate) async fn stream_logs_with_client(
+    client: Client,
     context: &str,
     namespace: &str,
     pod_name: &str,
@@ -81,9 +27,6 @@ pub async fn stream_logs(
 ) -> Result<UnboundedReceiverStream<LogStreamItem>> {
     info!(follow = config.follow, tail_lines = ?config.tail_lines, since_seconds = ?config.since_seconds, "starting log stream");
 
-    let client = create_client(Some(context))
-        .await
-        .with_context(|| format!("failed to create client for context '{context}'"))?;
     let pod_api: Api<Pod> = Api::namespaced(client, namespace);
 
     let params = LogParams {
@@ -148,4 +91,26 @@ pub async fn stream_logs(
     });
 
     Ok(UnboundedReceiverStream::new(rx))
+}
+
+/// Connect to a pod and return a stream of log items.
+#[instrument(
+    skip(cancel_rx, config),
+    fields(context, namespace, pod_name, container)
+)]
+pub async fn stream_logs(
+    context: &str,
+    namespace: &str,
+    pod_name: &str,
+    container: Option<&str>,
+    cancel_rx: watch::Receiver<bool>,
+    config: &LogStreamConfig,
+) -> Result<UnboundedReceiverStream<LogStreamItem>> {
+    let client = create_client(Some(context))
+        .await
+        .with_context(|| format!("failed to create client for context '{context}'"))?;
+    stream_logs_with_client(
+        client, context, namespace, pod_name, container, cancel_rx, config,
+    )
+    .await
 }

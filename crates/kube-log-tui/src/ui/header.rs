@@ -2,7 +2,7 @@ use jiff::ZonedDateTime;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Paragraph};
 
-use crate::app::App;
+use crate::session::WorkspaceSession;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -97,7 +97,7 @@ fn pastel_title_spans(theme: &crate::ui::theme::Theme) -> Vec<Span<'static>> {
     spans
 }
 
-pub fn render(frame: &mut Frame, app: &App, area: Rect) {
+pub fn render(frame: &mut Frame, app: &WorkspaceSession, area: Rect) {
     let theme = app.theme();
 
     let context = match app.current_context.as_str() {

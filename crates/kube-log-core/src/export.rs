@@ -11,7 +11,9 @@
 use std::io::{self, Write};
 
 use crate::filter::FilteredItem;
-use crate::types::{ClassifiedLine, CollapsedGroup, OutputFormat, PipelineOutput, Summary};
+use crate::types::{
+    ClassifiedLine, CollapsedGroup, FilterConfig, OutputFormat, PipelineOutput, Summary,
+};
 
 // ---------------------------------------------------------------------------
 // Hint generation
@@ -19,9 +21,15 @@ use crate::types::{ClassifiedLine, CollapsedGroup, OutputFormat, PipelineOutput,
 
 /// Generate the `_hint` field for LLM consumption.
 ///
-/// Describes what data this is, what was filtered, and the scale of reduction.
-pub fn generate_hint(context: &str, namespace: &str, summary: &Summary) -> String {
-    let mode = "Troubleshoot mode: only errors, warnings, lifecycle events, and novel patterns shown. Health checks and repeated lines suppressed.";
+/// Describes what data this is, what filter mode was applied, and the scale
+/// of reduction.
+pub fn generate_hint(
+    context: &str,
+    namespace: &str,
+    filter_config: &FilterConfig,
+    summary: &Summary,
+) -> String {
+    let mode = filter_config.mode_description();
     format!(
         "Kubernetes pod logs from context '{}', namespace '{}'. {} {} of {} lines omitted.",
         context, namespace, mode, summary.suppressed_lines, summary.total_lines,
@@ -210,11 +218,31 @@ mod tests {
     #[test]
     fn test_generate_hint() {
         let summary = make_summary();
-        let hint = generate_hint("prod-aks", "api", &summary);
+        let hint = generate_hint("prod-aks", "api", &FilterConfig::troubleshoot(), &summary);
         assert!(hint.contains("prod-aks"));
         assert!(hint.contains("api"));
         assert!(hint.contains("900 of 1000 lines omitted"));
         assert!(hint.contains("Troubleshoot mode"));
+    }
+
+    #[test]
+    fn test_generate_hint_reflects_non_troubleshoot_modes() {
+        let summary = make_summary();
+        let all_hint = generate_hint("prod-aks", "api", &FilterConfig::all(), &summary);
+        assert!(all_hint.contains("All mode"));
+        assert!(!all_hint.contains("Troubleshoot mode"));
+
+        let verbose_hint = generate_hint("prod-aks", "api", &FilterConfig::verbose(), &summary);
+        assert!(verbose_hint.contains("Verbose mode"));
+
+        let custom_hint = generate_hint(
+            "prod-aks",
+            "api",
+            &FilterConfig::from_include_list("error,warning"),
+            &summary,
+        );
+        assert!(custom_hint.contains("Custom filter mode"));
+        assert!(custom_hint.contains("error, warning"));
     }
 
     // -- JSON export --------------------------------------------------------

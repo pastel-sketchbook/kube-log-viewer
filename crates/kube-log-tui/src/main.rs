@@ -1,12 +1,16 @@
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use kube_log_tui::app::App;
+use kube_log_core::k8s::KubeClusterGateway;
+use kube_log_tui::prefs::FilePrefsStore;
+use kube_log_tui::runtime::TuiRuntime;
 use ratatui::prelude::*;
 use tracing::info;
 
@@ -96,7 +100,9 @@ async fn main() -> Result<()> {
     }
 
     // Run app
-    let result = App::run(&mut terminal).await;
+    let gateway = Arc::new(KubeClusterGateway::new());
+    let prefs_store = Arc::new(FilePrefsStore::platform_default());
+    let result = TuiRuntime::run(&mut terminal, gateway, prefs_store).await;
 
     // Restore terminal
     disable_raw_mode().context("failed to disable raw mode")?;

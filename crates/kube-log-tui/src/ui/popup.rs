@@ -2,7 +2,8 @@ use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 
-use crate::app::{App, EXPORT_FORMAT_OPTIONS, ExportFormat, PopupKind, TIME_RANGE_OPTIONS};
+use crate::log_export::{EXPORT_FORMAT_OPTIONS, ExportFormat, export_filename};
+use crate::session::{PopupKind, TIME_RANGE_OPTIONS, WorkspaceSession};
 
 /// Build styled list items, highlighting the currently-selected value.
 fn styled_items<'a>(
@@ -26,7 +27,11 @@ fn styled_items<'a>(
 }
 
 /// Build list items for time range options, highlighting the active range.
-fn time_range_items(app: &App, highlight: Color, normal: Color) -> Vec<ListItem<'static>> {
+fn time_range_items(
+    app: &WorkspaceSession,
+    highlight: Color,
+    normal: Color,
+) -> Vec<ListItem<'static>> {
     let current_label = app.time_range.label();
     TIME_RANGE_OPTIONS
         .iter()
@@ -51,12 +56,10 @@ fn export_format_items(normal: Color) -> Vec<ListItem<'static>> {
 
 /// Generate a preview filename for the given export format.
 fn export_preview_filename(format: ExportFormat) -> String {
-    let ext = format.extension();
-    let ts = jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S");
-    format!("kube-log-viewer-export-{ts}.{ext}")
+    export_filename(format, &jiff::ZonedDateTime::now())
 }
 
-pub fn render(frame: &mut Frame, app: &mut App) {
+pub fn render(frame: &mut Frame, app: &mut WorkspaceSession) {
     let Some(kind) = app.popup else { return };
 
     // Copy theme colors upfront so we don't hold an immutable borrow on `app`

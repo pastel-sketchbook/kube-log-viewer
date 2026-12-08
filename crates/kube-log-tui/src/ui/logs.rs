@@ -4,18 +4,19 @@ use jiff::{Timestamp, tz::TimeZone};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
-use crate::app::{App, Focus, InputMode, MAX_STREAMS, StreamMode, TimestampMode};
+use crate::session::{Focus, InputMode, MAX_STREAMS, StreamMode, TimestampMode, WorkspaceSession};
 use crate::ui::theme::Theme;
 use kube_log_core::parse::{
     TIMESTAMP_RE, format_json_line, parse_log_timestamp, strip_duplicate_timestamp,
 };
+use kube_log_core::record::{LogLevel, detect_log_level};
 
 /// Render the final paragraph widget with wrap-scrolling, zebra striping, and
 /// optional search bar. Shared by `render_single_or_merged` and `render_pane`.
 #[allow(clippy::too_many_arguments)]
 fn render_log_paragraph(
     frame: &mut Frame,
-    app: &App,
+    app: &WorkspaceSession,
     area: Rect,
     title_spans: Vec<Span<'_>>,
     border_color: Color,
@@ -79,7 +80,7 @@ fn render_log_paragraph(
 /// duplicating the "all lines filtered" empty-state widget.
 fn render_empty_hint(
     frame: &mut Frame,
-    app: &App,
+    app: &WorkspaceSession,
     area: Rect,
     title_spans: Vec<Span<'_>>,
     border_color: Color,
@@ -121,7 +122,7 @@ const STREAM_COLORS: &[Color] = &[
 ];
 
 /// Get the color for a stream source based on its index in the streams list.
-fn stream_color(app: &App, source: &str) -> Color {
+fn stream_color(app: &WorkspaceSession, source: &str) -> Color {
     let idx = app
         .streams
         .iter()
@@ -130,7 +131,7 @@ fn stream_color(app: &App, source: &str) -> Color {
     STREAM_COLORS[idx % STREAM_COLORS.len()]
 }
 
-pub fn render(frame: &mut Frame, app: &App, area: Rect) {
+pub fn render(frame: &mut Frame, app: &WorkspaceSession, area: Rect) {
     if app.stream_mode == StreamMode::Split && app.streams.len() >= 2 {
         render_split(frame, app, area);
     } else {
@@ -138,7 +139,7 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn render_single_or_merged(frame: &mut Frame, app: &App, area: Rect) {
+fn render_single_or_merged(frame: &mut Frame, app: &WorkspaceSession, area: Rect) {
     let title = match (&app.selected_pod, &app.selected_container) {
         (Some(pod), Some(container)) => format!(" Logs: {} / {} ", pod, container),
         (Some(pod), None) => format!(" Logs: {} ", pod),
@@ -278,7 +279,7 @@ fn render_single_or_merged(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn render_split(frame: &mut Frame, app: &App, area: Rect) {
+fn render_split(frame: &mut Frame, app: &WorkspaceSession, area: Rect) {
     let n = app.streams.len().min(MAX_STREAMS);
     if n == 0 {
         return;
@@ -308,7 +309,7 @@ fn render_split(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn render_pane(frame: &mut Frame, app: &App, area: Rect, pane_idx: usize) {
+fn render_pane(frame: &mut Frame, app: &WorkspaceSession, area: Rect, pane_idx: usize) {
     let theme = app.theme();
     let is_active = pane_idx == app.active_pane;
 
@@ -457,7 +458,7 @@ fn apply_zebra_to_buffer(frame: &mut Frame, area: Rect, zebra_rows: &[bool], zeb
     }
 }
 
-fn render_search_input(frame: &mut Frame, app: &App, area: Rect) {
+fn render_search_input(frame: &mut Frame, app: &WorkspaceSession, area: Rect) {
     let theme = app.theme();
     let input_area = Rect {
         x: area.x + 1,
@@ -519,14 +520,11 @@ fn colorize_log_line<'a>(
     theme: &Theme,
     timestamp_mode: TimestampMode,
 ) -> Vec<Span<'a>> {
-    let level_color = if line.contains("ERROR") || line.contains("error") {
-        Some(theme.log_error)
-    } else if line.contains("WARN") || line.contains("warn") {
-        Some(theme.log_warn)
-    } else if line.contains("DEBUG") || line.contains("debug") {
-        Some(theme.log_debug)
-    } else {
-        None
+    let level_color = match detect_log_level(line) {
+        Some(LogLevel::Error) => Some(theme.log_error),
+        Some(LogLevel::Warn) => Some(theme.log_warn),
+        Some(LogLevel::Debug) => Some(theme.log_debug),
+        Some(LogLevel::Trace | LogLevel::Info) | None => None,
     };
 
     if let Some(m) = TIMESTAMP_RE.find(line) {

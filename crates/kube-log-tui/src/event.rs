@@ -1,4 +1,4 @@
-use kube_log_core::k8s::pods::PodInfo;
+use kube_log_core::cluster::PodInfo;
 
 #[derive(Debug)]
 pub enum AppEvent {

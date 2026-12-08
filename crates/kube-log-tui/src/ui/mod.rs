@@ -9,10 +9,10 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph};
 
-use crate::app::App;
+use crate::session::WorkspaceSession;
 
 /// Top-level render function -- draws the full UI for one frame.
-pub fn render(frame: &mut Frame, app: &mut App) {
+pub fn render(frame: &mut Frame, app: &mut WorkspaceSession) {
     // Paint the entire screen with the theme's own background color so that
     // no terminal-default background leaks through (important for light themes).
     let bg = app.theme().bg;
@@ -59,7 +59,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 // Help overlay
 // ---------------------------------------------------------------------------
 
-fn render_help(frame: &mut Frame, app: &App) {
+fn render_help(frame: &mut Frame, app: &WorkspaceSession) {
     let area = centered_rect(75, 60, frame.area());
     frame.render_widget(Clear, area);
 

@@ -19,7 +19,9 @@ use jiff::Timestamp;
 
 use crate::classify::normalize;
 use crate::filter::FilterStats;
-use crate::types::{ClassifiedLine, ErrorBucket, LineClass, RestartEvent, Summary, TimelineEntry};
+use crate::types::{
+    ClassifiedLine, ErrorBucket, LineClass, PodSummary, RestartEvent, Summary, TimelineEntry,
+};
 
 // ---------------------------------------------------------------------------
 // Caps (from ADR-0007)
@@ -175,8 +177,13 @@ impl TimelineAccumulator {
 ///
 /// `lines` should be the *full* set of classified lines (before filtering),
 /// so that counts are accurate. `filter_stats` provides the suppressed count
-/// from the filter stage.
-pub fn reduce(lines: &[ClassifiedLine], filter_stats: &FilterStats) -> Summary {
+/// from the filter stage, and `pods` provides live pod status summaries so the
+/// returned [`Summary`] is complete upon construction.
+pub fn reduce(
+    lines: &[ClassifiedLine],
+    filter_stats: &FilterStats,
+    pods: Vec<PodSummary>,
+) -> Summary {
     let mut errors = BucketAccumulator::new();
     let mut warnings = BucketAccumulator::new();
     let mut timeline = TimelineAccumulator::new();
@@ -248,7 +255,7 @@ pub fn reduce(lines: &[ClassifiedLine], filter_stats: &FilterStats) -> Summary {
         suppressed_lines: filter_stats.suppressed,
         error_count,
         warning_count,
-        pods: vec![], // Populated by the caller with live PodInfo data.
+        pods,
         top_errors: errors.into_sorted(MAX_ERROR_BUCKETS),
         top_warnings: warnings.into_sorted(MAX_WARNING_BUCKETS),
         timeline: timeline.into_sorted(MAX_TIMELINE_BUCKETS),
@@ -318,7 +325,7 @@ mod tests {
             make_line(LineClass::Novel, "new pattern"),
         ];
 
-        let summary = reduce(&lines, &default_stats(100, 96));
+        let summary = reduce(&lines, &default_stats(100, 96), vec![]);
         assert_eq!(summary.error_count, 2);
         assert_eq!(summary.warning_count, 1);
         assert_eq!(summary.total_lines, 100);
@@ -335,7 +342,7 @@ mod tests {
             make_line_at(LineClass::Error, "err3", 10),
         ];
 
-        let summary = reduce(&lines, &default_stats(3, 0));
+        let summary = reduce(&lines, &default_stats(3, 0), vec![]);
         let (first, last) = summary.time_range;
         assert!(first.is_some());
         assert!(last.is_some());
@@ -357,7 +364,7 @@ mod tests {
         let mut line = make_line(LineClass::Error, "err");
         line.timestamp = None;
 
-        let summary = reduce(&[line], &default_stats(1, 0));
+        let summary = reduce(&[line], &default_stats(1, 0), vec![]);
         assert!(summary.time_range.0.is_none());
         assert!(summary.time_range.1.is_none());
     }
@@ -372,7 +379,7 @@ mod tests {
             make_line_at(LineClass::Error, "ERROR connection refused to db:3306", 2),
         ];
 
-        let summary = reduce(&lines, &default_stats(2, 0));
+        let summary = reduce(&lines, &default_stats(2, 0), vec![]);
         // Both should collapse into one error bucket (port numbers normalize).
         assert_eq!(summary.top_errors.len(), 1);
         assert_eq!(summary.top_errors[0].count, 2);
@@ -387,7 +394,7 @@ mod tests {
             make_line(LineClass::Error, "ERROR common problem abc"),
         ];
 
-        let summary = reduce(&lines, &default_stats(4, 0));
+        let summary = reduce(&lines, &default_stats(4, 0), vec![]);
         assert!(summary.top_errors.len() >= 2);
         // Most frequent first.
         assert!(summary.top_errors[0].count >= summary.top_errors[1].count);
@@ -405,7 +412,7 @@ mod tests {
             })
             .collect();
 
-        let summary = reduce(&lines, &default_stats(25, 0));
+        let summary = reduce(&lines, &default_stats(25, 0), vec![]);
         assert!(summary.top_errors.len() <= MAX_ERROR_BUCKETS);
     }
 
@@ -419,7 +426,7 @@ mod tests {
             make_line(LineClass::Warning, "WARN deprecated API"),
         ];
 
-        let summary = reduce(&lines, &default_stats(3, 0));
+        let summary = reduce(&lines, &default_stats(3, 0), vec![]);
         assert!(!summary.top_warnings.is_empty());
         // First bucket should be the most frequent.
         assert!(summary.top_warnings[0].count >= 1);
@@ -436,7 +443,7 @@ mod tests {
             make_line_at(LineClass::Novel, "novel1", 2),
         ];
 
-        let summary = reduce(&lines, &default_stats(4, 0));
+        let summary = reduce(&lines, &default_stats(4, 0), vec![]);
         // 3 distinct minutes: 0, 1, 2.
         assert_eq!(summary.timeline.len(), 3);
         // Sorted by time.
@@ -457,7 +464,7 @@ mod tests {
             .map(|i| make_line_at(LineClass::Error, "err", i))
             .collect();
 
-        let summary = reduce(&lines, &default_stats(70, 0));
+        let summary = reduce(&lines, &default_stats(70, 0), vec![]);
         assert!(summary.timeline.len() <= MAX_TIMELINE_BUCKETS);
         // The earliest entries should be dropped, keeping minutes 10-69.
         let base: Timestamp = "2026-03-06T10:00:00Z".parse().unwrap();
@@ -473,7 +480,7 @@ mod tests {
         let mut line = make_line(LineClass::Error, "err");
         line.timestamp = None;
 
-        let summary = reduce(&[line], &default_stats(1, 0));
+        let summary = reduce(&[line], &default_stats(1, 0), vec![]);
         assert!(summary.timeline.is_empty());
     }
 
@@ -486,7 +493,7 @@ mod tests {
             make_line(LineClass::Novel, "first-seen pattern B"),
         ];
 
-        let summary = reduce(&lines, &default_stats(2, 0));
+        let summary = reduce(&lines, &default_stats(2, 0), vec![]);
         assert_eq!(summary.novel_patterns.len(), 2);
         assert!(
             summary
@@ -506,7 +513,7 @@ mod tests {
             .map(|i| make_line(LineClass::Novel, &format!("pattern {}", i)))
             .collect();
 
-        let summary = reduce(&lines, &default_stats(40, 0));
+        let summary = reduce(&lines, &default_stats(40, 0), vec![]);
         assert!(summary.novel_patterns.len() <= MAX_NOVEL_PATTERNS);
     }
 
@@ -523,7 +530,7 @@ mod tests {
             make_line_at(LineClass::Lifecycle, "container started", 6), // not a restart
         ];
 
-        let summary = reduce(&lines, &default_stats(2, 0));
+        let summary = reduce(&lines, &default_stats(2, 0), vec![]);
         assert_eq!(summary.restart_events.len(), 1);
         assert_eq!(summary.restart_events[0].reason, "CrashLoopBackOff");
         assert_eq!(summary.restart_events[0].pod, "pod-1");
@@ -533,7 +540,7 @@ mod tests {
     fn test_oomkilled_detected_as_restart() {
         let lines = vec![make_line(LineClass::Lifecycle, "container OOMKilled")];
 
-        let summary = reduce(&lines, &default_stats(1, 0));
+        let summary = reduce(&lines, &default_stats(1, 0), vec![]);
         assert_eq!(summary.restart_events.len(), 1);
         assert_eq!(summary.restart_events[0].reason, "OOMKilled");
     }
@@ -542,7 +549,7 @@ mod tests {
 
     #[test]
     fn test_empty_input() {
-        let summary = reduce(&[], &default_stats(0, 0));
+        let summary = reduce(&[], &default_stats(0, 0), vec![]);
         assert_eq!(summary.total_lines, 0);
         assert_eq!(summary.error_count, 0);
         assert_eq!(summary.warning_count, 0);
@@ -553,13 +560,20 @@ mod tests {
         assert!(summary.restart_events.is_empty());
     }
 
-    // -- Pods field is empty (populated by caller) --------------------------
+    // -- Pods populated at construction -------------------------------------
 
     #[test]
-    fn test_pods_empty_by_default() {
+    fn test_pods_populated_at_construction() {
         let lines = vec![make_line(LineClass::Error, "err")];
-        let summary = reduce(&lines, &default_stats(1, 0));
-        assert!(summary.pods.is_empty());
+        let pods = vec![PodSummary {
+            name: "api-1".to_string(),
+            status: "Running".to_string(),
+            restarts: 2,
+        }];
+        let summary = reduce(&lines, &default_stats(1, 0), pods);
+        assert_eq!(summary.pods.len(), 1);
+        assert_eq!(summary.pods[0].name, "api-1");
+        assert_eq!(summary.pods[0].restarts, 2);
     }
 
     // -- ErrorBucket fields -------------------------------------------------
@@ -572,7 +586,7 @@ mod tests {
             make_line_at(LineClass::Error, "ERROR same pattern", 3),
         ];
 
-        let summary = reduce(&lines, &default_stats(3, 0));
+        let summary = reduce(&lines, &default_stats(3, 0), vec![]);
         assert_eq!(summary.top_errors.len(), 1);
         let bucket = &summary.top_errors[0];
         assert_eq!(bucket.count, 3);

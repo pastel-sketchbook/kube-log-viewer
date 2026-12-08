@@ -9,15 +9,18 @@
 //!   | opencode run "Diagnose this Kubernetes incident"
 //! ```
 
+use std::io;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
 use clap::{CommandFactory, Parser};
 use clap_complete::CompleteEnv;
+use kube_log_core::k8s::KubeClusterGateway;
 
 mod cli;
 mod complete;
-mod output;
+mod query;
+mod render;
 
 /// Known subcommand names and aliases.
 const SUBCOMMANDS: &[&str] = &["logs", "pods", "po", "contexts", "ctx", "namespaces", "ns"];
@@ -91,11 +94,17 @@ fn write_cli_error(e: &anyhow::Error) {
 }
 
 async fn run(args: cli::Cli) -> Result<()> {
+    let gateway = KubeClusterGateway::new();
+    let runner = query::LogQueryRunner::new(&gateway);
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let mut err = io::stderr();
+
     match args.command.unwrap_or(cli::Command::Logs(args.logs_args)) {
-        cli::Command::Logs(args) => output::run_logs(args).await,
-        cli::Command::Pods(args) => output::run_pods(args).await,
-        cli::Command::Contexts => output::run_contexts().await,
-        cli::Command::Namespaces(args) => output::run_namespaces(args).await,
+        cli::Command::Logs(args) => runner.execute_logs(args, &mut out, &mut err).await,
+        cli::Command::Pods(args) => runner.execute_pods(args, &mut out).await,
+        cli::Command::Contexts => runner.execute_contexts(&mut out).await,
+        cli::Command::Namespaces(args) => runner.execute_namespaces(args, &mut out).await,
     }
 }
 

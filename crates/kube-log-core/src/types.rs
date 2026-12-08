@@ -18,7 +18,7 @@ use serde_json::Value as JsonValue;
 
 /// The semantic class assigned to a log line by the classifier.
 ///
-/// Applied in priority order: Error > Warning > Lifecycle > HealthCheck >
+/// Applied in priority order: Error > Warning > HealthCheck > Lifecycle >
 /// Repeated > Novel > Normal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -237,7 +237,7 @@ pub struct RestartEvent {
 /// Which line classes to include in filtered output.
 ///
 /// Used by the filter stage to determine which classified lines pass through.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilterConfig {
     /// Include error-class lines.
     pub error: bool,
@@ -332,6 +332,46 @@ impl FilterConfig {
             LineClass::HealthCheck => self.healthcheck,
             LineClass::Repeated { .. } => self.repeated,
             LineClass::Normal => self.normal,
+        }
+    }
+
+    /// Human-readable description of this filter mode for LLM hints.
+    pub fn mode_description(&self) -> String {
+        if *self == Self::troubleshoot() {
+            "Troubleshoot mode: only errors, warnings, lifecycle events, and novel patterns shown. Health checks and repeated lines suppressed.".to_string()
+        } else if *self == Self::verbose() {
+            "Verbose mode: errors, warnings, lifecycle events, novel patterns, and normal lines shown. Health checks and repeated lines suppressed.".to_string()
+        } else if *self == Self::all() {
+            "All mode: all log classes shown without suppression.".to_string()
+        } else {
+            let mut included = Vec::new();
+            if self.error {
+                included.push("error");
+            }
+            if self.warning {
+                included.push("warning");
+            }
+            if self.lifecycle {
+                included.push("lifecycle");
+            }
+            if self.novel {
+                included.push("novel");
+            }
+            if self.healthcheck {
+                included.push("healthcheck");
+            }
+            if self.normal {
+                included.push("normal");
+            }
+            if self.repeated {
+                included.push("repeated");
+            }
+            let list = if included.is_empty() {
+                "none".to_string()
+            } else {
+                included.join(", ")
+            };
+            format!("Custom filter mode: only [{list}] classes shown.")
         }
     }
 }

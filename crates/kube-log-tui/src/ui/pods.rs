@@ -1,9 +1,9 @@
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, List, ListItem};
 
-use crate::app::{App, Focus};
+use crate::session::{Focus, WorkspaceSession};
 
-pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
+pub fn render(frame: &mut Frame, app: &mut WorkspaceSession, area: Rect) {
     let theme = app.theme();
     let title = format!(" Pods ({}) ", app.pods.len());
 

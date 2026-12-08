@@ -19,7 +19,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::parse::{self, TIMESTAMP_RE};
+use crate::parse::TIMESTAMP_RE;
+use crate::record::{ParsedLogRecord, detect_log_level};
 use crate::types::{ClassifiedLine, LineClass};
 
 // ---------------------------------------------------------------------------
@@ -170,45 +171,46 @@ impl Classifier {
     /// timestamp, level, message, and structured fields (for JSON lines),
     /// then assigns a [`LineClass`] based on content analysis and dedup state.
     pub fn classify(&mut self, raw: &str, pod: &str, container: Option<&str>) -> ClassifiedLine {
-        // Parse timestamp from the raw line.
-        let timestamp = TIMESTAMP_RE
-            .find(raw)
-            .and_then(|m| parse::parse_log_timestamp(m.as_str().trim()));
-
-        // Try to extract structured fields from JSON.
-        let (level, msg, fields) = extract_json_fields(raw);
+        let parsed = ParsedLogRecord::parse(raw);
 
         // Build the text to classify. For JSON lines, we construct a string
         // from the message + field *values* (not keys) so that JSON key names
         // like `"error":""` don't inject false keywords. For non-JSON lines,
-        // fall back to the raw text.
+        // fall back to the ANSI-cleaned raw text.
         let classify_text_owned: Option<String>;
-        let classify_text: &str = if let Some(ref m) = msg {
+        let classify_text: &str = if let Some(ref m) = parsed.msg {
             m.as_str()
-        } else if let Some(ref f) = fields {
+        } else if let Some(ref f) = parsed.fields {
             // No msg field — build classify text from field values only.
             classify_text_owned = Some(build_classify_text_from_fields(f));
-            classify_text_owned.as_deref().unwrap_or(raw)
+            classify_text_owned.as_deref().unwrap_or(&parsed.clean_raw)
         } else {
-            raw
+            &parsed.clean_raw
         };
 
         // Determine the level string: from JSON extraction or from raw text.
-        let level = level.or_else(|| detect_level_from_text(classify_text));
+        let level = parsed
+            .level
+            .or_else(|| detect_log_level(classify_text).map(|l| l.as_str().to_string()));
 
         // Classify in priority order, passing structured fields and level for
         // JSON-aware detection.
-        let class = self.classify_content(classify_text, raw, fields.as_ref(), level.as_deref());
+        let class = self.classify_content(
+            classify_text,
+            &parsed.clean_raw,
+            parsed.fields.as_ref(),
+            level.as_deref(),
+        );
 
         ClassifiedLine {
-            timestamp,
+            timestamp: parsed.timestamp,
             pod: pod.to_string(),
             container: container.map(|s| s.to_string()),
             class,
             level,
-            msg,
-            raw: raw.to_string(),
-            fields,
+            msg: parsed.msg,
+            raw: parsed.clean_raw,
+            fields: parsed.fields,
         }
     }
 
@@ -313,8 +315,8 @@ pub fn is_health_check_line(raw: &str) -> bool {
     }
 
     // 2. If the line is JSON, also inspect structured fields.
-    let (_, _, fields) = extract_json_fields(raw);
-    is_json_healthcheck(fields.as_ref())
+    let parsed = ParsedLogRecord::parse(raw);
+    is_json_healthcheck(parsed.fields.as_ref())
 }
 
 // ---------------------------------------------------------------------------
@@ -504,31 +506,13 @@ fn build_classify_text_from_fields(fields: &serde_json::Map<String, Value>) -> S
 }
 
 /// Try to detect log level from the raw text (non-JSON lines).
+#[cfg(test)]
 fn detect_level_from_text(text: &str) -> Option<String> {
-    // Look for common level patterns: [ERROR], [WARN], ERROR, WARN, INFO, etc.
-    let upper = text.to_uppercase();
-    if upper.contains("ERROR") || upper.contains("FATAL") || upper.contains("PANIC") {
-        Some("ERROR".to_string())
-    } else if upper.contains("WARN") {
-        Some("WARN".to_string())
-    } else if upper.contains("INFO") {
-        Some("INFO".to_string())
-    } else if upper.contains("DEBUG") {
-        Some("DEBUG".to_string())
-    } else if upper.contains("TRACE") {
-        Some("TRACE".to_string())
-    } else {
-        None
-    }
+    detect_log_level(text).map(|l| l.as_str().to_string())
 }
 
-// ---------------------------------------------------------------------------
-// JSON field extraction
-// ---------------------------------------------------------------------------
-
 /// Extract level, message, and remaining fields from a JSON log line.
-///
-/// Returns `(level, msg, fields)`. For non-JSON lines, returns `(None, None, None)`.
+#[cfg(test)]
 fn extract_json_fields(
     raw: &str,
 ) -> (
@@ -536,44 +520,8 @@ fn extract_json_fields(
     Option<String>,
     Option<serde_json::Map<String, Value>>,
 ) {
-    // Skip optional K8s timestamp prefix.
-    let json_part = match TIMESTAMP_RE.find(raw) {
-        Some(m) if raw[m.end()..].starts_with('{') => &raw[m.end()..],
-        _ if raw.starts_with('{') => raw,
-        _ => return (None, None, None),
-    };
-
-    let obj = match serde_json::from_str::<Value>(json_part) {
-        Ok(Value::Object(map)) => map,
-        _ => return (None, None, None),
-    };
-
-    let mut level = None;
-    let mut msg = None;
-    let mut remaining = serde_json::Map::new();
-
-    for (key, val) in &obj {
-        let key_lower = key.to_lowercase();
-        if parse::LEVEL_KEYS.contains(&key_lower.as_str()) {
-            if let Some(s) = val.as_str() {
-                level = Some(s.to_uppercase());
-            }
-        } else if parse::MSG_KEYS.contains(&key_lower.as_str()) {
-            if let Some(s) = val.as_str() {
-                msg = Some(s.to_string());
-            }
-        } else if !parse::TIME_KEYS.contains(&key_lower.as_str()) {
-            remaining.insert(key.clone(), val.clone());
-        }
-    }
-
-    let fields = if remaining.is_empty() {
-        None
-    } else {
-        Some(remaining)
-    };
-
-    (level, msg, fields)
+    let parsed = ParsedLogRecord::parse(raw);
+    (parsed.level, parsed.msg, parsed.fields)
 }
 
 // ---------------------------------------------------------------------------

@@ -1,7 +1,10 @@
 pub mod classify;
+pub mod cluster;
+pub mod container_selection;
 pub mod export;
 pub mod filter;
 pub mod k8s;
 pub mod parse;
+pub mod record;
 pub mod reduce;
 pub mod types;

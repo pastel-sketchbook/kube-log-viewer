@@ -956,6 +956,19 @@ pub const POSTRBOARD_LIGHT: Theme = Theme {
     popup_fg: Color::Rgb(0x11, 0x18, 0x27),
 };
 
+/// Resolve a theme name to its index in [`THEMES`], defaulting to `0`.
+pub fn theme_index_by_name(name: Option<&str>) -> usize {
+    let Some(name) = name else {
+        return 0;
+    };
+    THEMES.iter().position(|t| t.name == name).unwrap_or(0)
+}
+
+/// Return the theme name at `index`, if in bounds.
+pub fn theme_name_at(index: usize) -> Option<&'static str> {
+    THEMES.get(index).map(|t| t.name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -982,6 +995,16 @@ mod tests {
                 !names[i + 1..].contains(name),
                 "duplicate theme name: {name}"
             );
+        }
+    }
+
+    #[test]
+    fn theme_name_lookup_defaults_and_round_trips() {
+        assert_eq!(theme_index_by_name(None), 0);
+        assert_eq!(theme_index_by_name(Some("NonExistentTheme")), 0);
+        for (i, theme) in THEMES.iter().enumerate() {
+            assert_eq!(theme_name_at(i), Some(theme.name));
+            assert_eq!(theme_index_by_name(Some(theme.name)), i);
         }
     }
 }

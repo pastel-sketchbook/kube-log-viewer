@@ -141,17 +141,8 @@ pub const MSG_KEYS: &[&str] = &["msg", "message"];
 /// The output is designed to feed into `colorize_log_line()` so that
 /// the extracted timestamp gets muted color and the level gets keyword color.
 pub fn format_json_line(line: &str) -> Cow<'_, str> {
-    // Detect optional K8s timestamp prefix (from LogParams.timestamps=true).
-    // Lines may look like: `2026-02-24T16:36:51.600Z {"time":"...","msg":"hello"}`
-    let (ts_prefix, json_part) = match TIMESTAMP_RE.find(line) {
-        Some(m) if line[m.end()..].starts_with('{') => (&line[..m.end()], &line[m.end()..]),
-        _ if line.starts_with('{') => ("", line),
-        _ => return Cow::Borrowed(line),
-    };
-
-    let obj = match serde_json::from_str::<Value>(json_part) {
-        Ok(Value::Object(map)) => map,
-        _ => return Cow::Borrowed(line),
+    let Some((ts_prefix, obj)) = crate::record::parse_json_object(line) else {
+        return Cow::Borrowed(line);
     };
 
     let mut parts: Vec<String> = Vec::new();
@@ -161,44 +152,44 @@ pub fn format_json_line(line: &str) -> Cow<'_, str> {
     if !ts_prefix.is_empty() {
         parts.push(ts_prefix.trim_end().to_string());
         // Mark JSON time fields as used so they don't appear as key=value
-        for &key in TIME_KEYS {
-            if obj.contains_key(key) {
-                used_keys.push(key);
+        for key in obj.keys() {
+            if TIME_KEYS.contains(&key.to_lowercase().as_str()) {
+                used_keys.push(key.as_str());
             }
         }
     } else {
-        for &key in TIME_KEYS {
-            if let Some(val) = obj.get(key)
+        for &target in TIME_KEYS {
+            if let Some((key, val)) = obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(target))
                 && let Some(s) = val.as_str()
                 && !s.is_empty()
             {
                 parts.push(s.to_string());
-                used_keys.push(key);
+                used_keys.push(key.as_str());
                 break;
             }
         }
     }
 
     // 2. Extract level
-    for &key in LEVEL_KEYS {
-        if let Some(val) = obj.get(key)
+    for &target in LEVEL_KEYS {
+        if let Some((key, val)) = obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(target))
             && let Some(s) = val.as_str()
             && !s.is_empty()
         {
             parts.push(format!("[{}]", s.to_uppercase()));
-            used_keys.push(key);
+            used_keys.push(key.as_str());
             break;
         }
     }
 
     // 3. Extract message
-    for &key in MSG_KEYS {
-        if let Some(val) = obj.get(key)
+    for &target in MSG_KEYS {
+        if let Some((key, val)) = obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(target))
             && let Some(s) = val.as_str()
             && !s.is_empty()
         {
             parts.push(s.to_string());
-            used_keys.push(key);
+            used_keys.push(key.as_str());
             break;
         }
     }
