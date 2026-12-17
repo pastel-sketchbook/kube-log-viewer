@@ -11,11 +11,10 @@ use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, error, info, instrument};
 
-use super::create_client;
-pub use crate::cluster::{PodInfo, PodWatchItem};
+use crate::cluster::{PodInfo, PodWatchItem};
 
 /// Translate a raw K8s OpenAPI `Pod` into the domain [`PodInfo`] model.
-pub fn pod_info_from_k8s(pod: &Pod) -> PodInfo {
+pub(crate) fn pod_info_from_k8s(pod: &Pod) -> PodInfo {
     let name = pod.metadata.name.clone().unwrap_or_default();
 
     let status = pod
@@ -68,15 +67,6 @@ pub(crate) async fn list_pods_with_client(
     info!(context, namespace, count = pods.len(), "loaded pods");
 
     Ok(pods)
-}
-
-/// List pods in the given namespace and context, returning structured info.
-#[instrument(skip_all, fields(context, namespace))]
-pub async fn list_pods(context: &str, namespace: &str) -> Result<Vec<PodInfo>> {
-    let client = create_client(Some(context))
-        .await
-        .with_context(|| format!("failed to create client for context '{context}'"))?;
-    list_pods_with_client(client, context, namespace).await
 }
 
 /// Watch pods in the given namespace using an existing client.
@@ -166,19 +156,6 @@ pub(crate) fn watch_pods_with_client(
     });
 
     UnboundedReceiverStream::new(rx)
-}
-
-/// Watch pods in the given namespace via the Kubernetes watch API.
-#[instrument(skip_all, fields(context, namespace))]
-pub async fn watch_pods(
-    context: &str,
-    namespace: &str,
-    cancel_rx: watch::Receiver<bool>,
-) -> Result<UnboundedReceiverStream<PodWatchItem>> {
-    let client = create_client(Some(context)).await.with_context(|| {
-        format!("failed to create client for pod watcher (context '{context}')")
-    })?;
-    Ok(watch_pods_with_client(client, namespace, cancel_rx))
 }
 
 #[cfg(test)]

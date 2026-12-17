@@ -417,23 +417,32 @@ fn test_follow_mode_tracks_new_lines() {
 #[test]
 fn test_namespace_fallback_after_context_switch() {
     let mut session = test_session();
+    session.current_context = "aks-prod".to_string();
     session.current_namespace = "my-custom-ns".to_string();
 
-    session.apply_event(AppEvent::NamespacesLoaded(
-        String::new(),
+    let effects = session.apply_event(AppEvent::NamespacesLoaded(
+        "aks-prod".to_string(),
         vec!["default".to_string(), "kube-system".to_string()],
     ));
 
     assert_eq!(session.current_namespace, "default");
+    assert_eq!(
+        effects,
+        vec![Effect::WatchPods {
+            context: "aks-prod".to_string(),
+            namespace: "default".to_string(),
+        }]
+    );
 }
 
 #[test]
 fn test_namespace_preserved_when_still_present() {
     let mut session = test_session();
+    session.current_context = "aks-prod".to_string();
     session.current_namespace = "monitoring".to_string();
 
-    session.apply_event(AppEvent::NamespacesLoaded(
-        String::new(),
+    let effects = session.apply_event(AppEvent::NamespacesLoaded(
+        "aks-prod".to_string(),
         vec![
             "default".to_string(),
             "monitoring".to_string(),
@@ -442,6 +451,7 @@ fn test_namespace_preserved_when_still_present() {
     ));
 
     assert_eq!(session.current_namespace, "monitoring");
+    assert!(effects.is_empty());
 }
 
 // ---------------------------------------------------------------------------

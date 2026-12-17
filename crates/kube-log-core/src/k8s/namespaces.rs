@@ -4,8 +4,6 @@ use kube::Client;
 use kube::api::Api;
 use tracing::{info, instrument};
 
-use super::create_client;
-
 /// List all namespace names in the cluster using an existing client.
 #[instrument(skip_all, fields(context))]
 pub(crate) async fn list_namespaces_with_client(
@@ -28,13 +26,4 @@ pub(crate) async fn list_namespaces_with_client(
     info!(context, count = namespaces.len(), "loaded namespaces");
 
     Ok(namespaces)
-}
-
-/// List all namespace names in the cluster for the given context.
-#[instrument(skip_all, fields(context))]
-pub async fn list_namespaces(context: &str) -> Result<Vec<String>> {
-    let client = create_client(Some(context))
-        .await
-        .with_context(|| format!("failed to create client for context '{context}'"))?;
-    list_namespaces_with_client(client, context).await
 }

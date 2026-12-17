@@ -8,8 +8,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, info, instrument, warn};
 
-use super::create_client;
-pub use crate::cluster::{LogStreamConfig, LogStreamItem};
+use crate::cluster::{LogStreamConfig, LogStreamItem};
 
 /// Connect to a pod using an existing client and return a stream of log items.
 #[instrument(
@@ -91,26 +90,4 @@ pub(crate) async fn stream_logs_with_client(
     });
 
     Ok(UnboundedReceiverStream::new(rx))
-}
-
-/// Connect to a pod and return a stream of log items.
-#[instrument(
-    skip(cancel_rx, config),
-    fields(context, namespace, pod_name, container)
-)]
-pub async fn stream_logs(
-    context: &str,
-    namespace: &str,
-    pod_name: &str,
-    container: Option<&str>,
-    cancel_rx: watch::Receiver<bool>,
-    config: &LogStreamConfig,
-) -> Result<UnboundedReceiverStream<LogStreamItem>> {
-    let client = create_client(Some(context))
-        .await
-        .with_context(|| format!("failed to create client for context '{context}'"))?;
-    stream_logs_with_client(
-        client, context, namespace, pod_name, container, cancel_rx, config,
-    )
-    .await
 }

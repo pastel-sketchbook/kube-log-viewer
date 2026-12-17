@@ -13,14 +13,15 @@ use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use ratatui::widgets::ListState;
 use tracing::{debug, error, info};
 
+use kube_log_core::classify::is_health_check_line;
 use kube_log_core::cluster::PodInfo;
-use kube_log_core::parse::strip_ansi_escape_sequences;
+use kube_log_core::parse::{TIMESTAMP_RE, parse_log_timestamp, strip_ansi_escape_sequences};
 
-use crate::azure_auth;
+use crate::auth_policy;
 use crate::event::AppEvent;
 use crate::log_export::{EXPORT_FORMAT_OPTIONS, ExportFormat, ExportMetadata, ExportRequest};
 use crate::prefs::Prefs;
-use crate::ui::theme::{THEMES, Theme, theme_index_by_name, theme_name_at};
+use crate::theme::{THEMES, Theme, theme_index_by_name, theme_name_at};
 
 // ---------------------------------------------------------------------------
 // Workspace UI enums & value types
@@ -112,19 +113,39 @@ impl TimeRange {
 /// Maximum number of concurrent log streams.
 pub const MAX_STREAMS: usize = 4;
 
-/// A log line tagged with the source pod name.
+/// A log line tagged with the source pod name and pre-parsed filter metadata.
 /// Empty `source` indicates a system/internal message (errors, info).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaggedLine {
     pub source: String,
     pub line: String,
+    pub timestamp: Option<Timestamp>,
+    pub is_health_check: bool,
 }
 
 impl TaggedLine {
+    /// Parse a raw container log line once at ingest (ANSI stripping, leading
+    /// timestamp extraction, and health-check classification).
+    pub fn from_raw(source: String, raw: &str) -> Self {
+        let line = strip_ansi_escape_sequences(raw).into_owned();
+        let timestamp = TIMESTAMP_RE
+            .find(&line)
+            .and_then(|m| parse_log_timestamp(&line[..m.end()]));
+        let is_health_check = is_health_check_line(&line);
+        Self {
+            source,
+            line,
+            timestamp,
+            is_health_check,
+        }
+    }
+
     pub fn system(line: String) -> Self {
         Self {
             source: String::new(),
             line,
+            timestamp: None,
+            is_health_check: false,
         }
     }
 }
@@ -194,7 +215,8 @@ pub enum Effect {
     CancelAllStreams,
     ExportLogs(ExportRequest),
     StartAzureLogin,
-    InvalidateClusterCache,
+    /// Invalidate cached K8s clients to completion before reloading contexts.
+    ReloadClusterAfterAuth,
     SavePrefs(Prefs),
 }
 
@@ -867,6 +889,7 @@ impl WorkspaceSession {
                     );
                 } else {
                     debug!(count = namespaces.len(), "namespaces loaded");
+                    let prev_namespace = self.current_namespace.clone();
                     self.namespaces = namespaces;
 
                     if let Some(saved) = self.saved_namespace.take()
@@ -881,6 +904,13 @@ impl WorkspaceSession {
                             .first()
                             .cloned()
                             .unwrap_or_else(|| "default".to_string());
+                    }
+
+                    if self.current_namespace != prev_namespace {
+                        effects.push(Effect::WatchPods {
+                            context: self.current_context.clone(),
+                            namespace: self.current_namespace.clone(),
+                        });
                     }
                 }
             }
@@ -905,10 +935,7 @@ impl WorkspaceSession {
                 }
             }
             AppEvent::LogLine(source, line) => {
-                self.log_lines.push(TaggedLine {
-                    source,
-                    line: strip_ansi_escape_sequences(&line).into_owned(),
-                });
+                self.log_lines.push(TaggedLine::from_raw(source, &line));
                 if self.log_lines.len() > 50_000 {
                     debug!("log line cap reached, draining oldest 10,000 lines");
                     self.log_lines.drain(..10_000);
@@ -933,8 +960,7 @@ impl WorkspaceSession {
                         self.log_lines.push(TaggedLine::system(
                             "[INFO] az login succeeded — reloading cluster data…".to_string(),
                         ));
-                        effects.push(Effect::InvalidateClusterCache);
-                        effects.push(Effect::LoadContexts);
+                        effects.push(Effect::ReloadClusterAfterAuth);
                     }
                     Err(msg) => {
                         error!(message = %msg, "az login failed");
@@ -951,7 +977,7 @@ impl WorkspaceSession {
             }
             AppEvent::Error(msg) => {
                 error!(message = %msg, "background task error");
-                if azure_auth::is_auth_error(&msg) {
+                if auth_policy::is_auth_error(&msg) {
                     self.log_lines.push(TaggedLine::system(format!(
                         "[ERROR] {msg} (Azure credentials expired — run `az login`)"
                     )));
@@ -994,6 +1020,14 @@ impl WorkspaceSession {
     // -- Log querying & export requests -------------------------------------
 
     pub fn filtered_log_lines(&self) -> Vec<&TaggedLine> {
+        self.filtered_log_lines_at(Timestamp::now())
+    }
+
+    /// Filter log lines deterministically against an explicit wall-clock `now`.
+    ///
+    /// Uses pre-parsed `is_health_check` and `timestamp` fields populated at
+    /// ingest so render frames do not re-run regexes across the log buffer.
+    pub fn filtered_log_lines_at(&self, now: Timestamp) -> Vec<&TaggedLine> {
         let search_lower = if self.search_query.is_empty() {
             None
         } else {
@@ -1003,7 +1037,6 @@ impl WorkspaceSession {
         let cutoff = match self.time_range {
             TimeRange::All => None,
             TimeRange::Last(dur) => {
-                let now = Timestamp::now();
                 Some(now - SignedDuration::try_from(dur).unwrap_or(SignedDuration::ZERO))
             }
         };
@@ -1012,9 +1045,7 @@ impl WorkspaceSession {
             .log_lines
             .iter()
             .filter(|tl| {
-                if self.hide_health_checks
-                    && kube_log_core::classify::is_health_check_line(&tl.line)
-                {
+                if self.hide_health_checks && tl.is_health_check {
                     return false;
                 }
                 if let Some(ref lower) = search_lower
@@ -1022,10 +1053,7 @@ impl WorkspaceSession {
                 {
                     return false;
                 }
-                if let Some(cutoff_dt) = cutoff
-                    && let Some(m) = kube_log_core::parse::TIMESTAMP_RE.find(&tl.line)
-                    && let Some(dt) = kube_log_core::parse::parse_log_timestamp(&tl.line[..m.end()])
-                {
+                if let (Some(cutoff_dt), Some(dt)) = (cutoff, tl.timestamp) {
                     return dt >= cutoff_dt;
                 }
                 true
@@ -1033,35 +1061,38 @@ impl WorkspaceSession {
             .collect();
 
         if self.stream_mode == StreamMode::Merged && self.streams.len() > 1 {
-            lines.sort_by_cached_key(|tl| {
-                kube_log_core::parse::TIMESTAMP_RE
-                    .find(&tl.line)
-                    .and_then(|m| kube_log_core::parse::parse_log_timestamp(&tl.line[..m.end()]))
-                    .unwrap_or(Timestamp::MAX)
-            });
+            lines.sort_by_key(|tl| tl.timestamp.unwrap_or(Timestamp::MAX));
         }
 
         lines
     }
 
     pub fn filtered_log_lines_for_pane(&self, pane_idx: usize) -> Vec<&TaggedLine> {
+        self.filtered_log_lines_for_pane_at(pane_idx, Timestamp::now())
+    }
+
+    pub fn filtered_log_lines_for_pane_at(
+        &self,
+        pane_idx: usize,
+        now: Timestamp,
+    ) -> Vec<&TaggedLine> {
         let source = self
             .streams
             .get(pane_idx)
             .map(|h| h.pod_name.as_str())
             .unwrap_or("");
 
-        self.filtered_log_lines()
+        self.filtered_log_lines_at(now)
             .into_iter()
             .filter(|tl| tl.source.is_empty() || tl.source == source)
             .collect()
     }
 
-    fn collect_export_lines(&self) -> Vec<(String, String)> {
+    fn collect_export_lines(&self, now: Timestamp) -> Vec<(String, String)> {
         let lines = if self.stream_mode == StreamMode::Split {
-            self.filtered_log_lines_for_pane(self.active_pane)
+            self.filtered_log_lines_for_pane_at(self.active_pane, now)
         } else {
-            self.filtered_log_lines()
+            self.filtered_log_lines_at(now)
         };
         lines
             .into_iter()
@@ -1069,7 +1100,7 @@ impl WorkspaceSession {
             .collect()
     }
 
-    fn export_metadata(&self) -> ExportMetadata {
+    fn export_metadata_at(&self, exported_at: ZonedDateTime) -> ExportMetadata {
         let pod_names: Vec<String> = if self.stream_mode == StreamMode::Split {
             self.streams
                 .get(self.active_pane)
@@ -1082,12 +1113,20 @@ impl WorkspaceSession {
             context: self.current_context.clone(),
             namespace: self.current_namespace.clone(),
             pod_names,
-            exported_at: ZonedDateTime::now(),
+            exported_at,
         }
     }
 
     fn request_export(&mut self, format: ExportFormat) -> Option<Effect> {
-        let lines = self.collect_export_lines();
+        self.request_export_at(format, ZonedDateTime::now())
+    }
+
+    pub fn request_export_at(
+        &mut self,
+        format: ExportFormat,
+        now: ZonedDateTime,
+    ) -> Option<Effect> {
+        let lines = self.collect_export_lines(now.timestamp());
         if lines.is_empty() {
             self.log_lines.push(TaggedLine::system(
                 "[INFO] Nothing to export — no log lines".to_string(),
@@ -1096,7 +1135,7 @@ impl WorkspaceSession {
         }
         Some(Effect::ExportLogs(ExportRequest {
             format,
-            meta: self.export_metadata(),
+            meta: self.export_metadata_at(now),
             lines,
             include_source_prefix: self.stream_mode == StreamMode::Merged,
         }))
@@ -1120,14 +1159,11 @@ mod tests {
     }
 
     fn tl(line: &str) -> TaggedLine {
-        TaggedLine::system(line.to_string())
+        TaggedLine::from_raw(String::new(), line)
     }
 
     fn tl_src(source: &str, line: &str) -> TaggedLine {
-        TaggedLine {
-            source: source.to_string(),
-            line: line.to_string(),
-        }
+        TaggedLine::from_raw(source.to_string(), line)
     }
 
     fn session() -> WorkspaceSession {
@@ -1310,13 +1346,10 @@ mod tests {
         let dup_effects = s.apply_event(AppEvent::Error("HTTP 401 Unauthorized".into()));
         assert!(dup_effects.is_empty());
 
-        // Successful login invalidates cached K8s clients and reloads contexts.
+        // Successful login emits ordered reload effect (invalidate cache then reload contexts).
         let recovery_effects = s.apply_event(AppEvent::AzLoginCompleted(Ok(())));
         assert!(!s.az_login_in_progress);
-        assert_eq!(
-            recovery_effects,
-            vec![Effect::InvalidateClusterCache, Effect::LoadContexts]
-        );
+        assert_eq!(recovery_effects, vec![Effect::ReloadClusterAfterAuth]);
 
         // Failed login clears flag and logs error with no reload effect.
         s.az_login_in_progress = true;
@@ -1379,29 +1412,27 @@ mod tests {
     #[test]
     fn health_check_and_time_range_filtering() {
         let mut s = session();
-        let recent = format!("{} INFO healthy request", Timestamp::now());
+        let now: Timestamp = "2026-03-06T10:15:00Z".parse().expect("valid ts");
+        let recent = "2026-03-06T10:10:00Z INFO healthy request";
         s.log_lines = vec![
             tl("2020-01-01T00:00:00Z INFO very old line"),
-            tl(&format!(
-                "{} GET /healthz 200 kube-probe/1.32",
-                Timestamp::now()
-            )),
-            tl(&recent),
+            tl("2026-03-06T10:12:00Z GET /healthz 200 kube-probe/1.32"),
+            tl(recent),
             tl("plain line without timestamp"),
         ];
 
         // Health checks hidden by default.
-        assert_eq!(s.filtered_log_lines().len(), 3);
+        assert_eq!(s.filtered_log_lines_at(now).len(), 3);
 
         // Time range Last 15m drops 2020 line, keeps recent & unparseable.
         s.time_range = TimeRange::Last(Duration::from_secs(15 * 60));
-        let filtered = s.filtered_log_lines();
+        let filtered = s.filtered_log_lines_at(now);
         assert_eq!(filtered.len(), 2);
         assert!(filtered.iter().any(|l| l.line == recent));
 
         // Disabling health filter reveals kube-probe line.
         s.hide_health_checks = false;
-        assert_eq!(s.filtered_log_lines().len(), 3);
+        assert_eq!(s.filtered_log_lines_at(now).len(), 3);
     }
 
     #[test]
@@ -1514,12 +1545,27 @@ mod tests {
         ));
         assert!(s.namespaces.is_empty());
 
-        // Matching context preserves saved namespace.
-        s.apply_event(AppEvent::NamespacesLoaded(
+        // Matching context preserves saved namespace (already current_namespace -> no redundant WatchPods).
+        let effects = s.apply_event(AppEvent::NamespacesLoaded(
             "ctx-saved".into(),
             vec!["default".into(), "staging".into()],
         ));
         assert_eq!(s.current_namespace, "staging");
+        assert!(effects.is_empty());
+
+        // Fallback when current namespace disappears emits WatchPods for the new namespace.
+        let fallback_effects = s.apply_event(AppEvent::NamespacesLoaded(
+            "ctx-saved".into(),
+            vec!["alpha".into(), "beta".into()],
+        ));
+        assert_eq!(s.current_namespace, "alpha");
+        assert_eq!(
+            fallback_effects,
+            vec![Effect::WatchPods {
+                context: "ctx-saved".into(),
+                namespace: "alpha".into(),
+            }]
+        );
     }
 
     #[test]

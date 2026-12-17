@@ -5,11 +5,9 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::session::{Focus, InputMode, MAX_STREAMS, StreamMode, TimestampMode, WorkspaceSession};
-use crate::ui::theme::Theme;
-use kube_log_core::parse::{
-    TIMESTAMP_RE, format_json_line, parse_log_timestamp, strip_duplicate_timestamp,
-};
-use kube_log_core::record::{LogLevel, detect_log_level};
+use crate::theme::Theme;
+use kube_log_core::parse::{TIMESTAMP_RE, parse_log_timestamp, strip_duplicate_timestamp};
+use kube_log_core::record::{LogLevel, detect_log_level, format_json_line};
 
 /// Render the final paragraph widget with wrap-scrolling, zebra striping, and
 /// optional search bar. Shared by `render_single_or_merged` and `render_pane`.
@@ -641,7 +639,7 @@ fn push_non_match_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::theme::DARK;
+    use crate::theme::DARK;
 
     // -- colorize_log_line --------------------------------------------------
 

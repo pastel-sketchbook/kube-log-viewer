@@ -4,6 +4,8 @@
 //! Ensures ANSI stripping, timestamp extraction, case-insensitive JSON field
 //! decoding, and log-level detection happen consistently in one place.
 
+use std::borrow::Cow;
+
 use jiff::Timestamp;
 use serde_json::{Map, Value};
 
@@ -77,6 +79,82 @@ pub fn parse_json_object(line: &str) -> Option<(&str, Map<String, Value>)> {
         Ok(Value::Object(map)) => Some((ts_prefix, map)),
         _ => None,
     }
+}
+
+/// Flatten a JSON object line into `timestamp [LEVEL] message key=value ...`.
+///
+/// Returns `Cow::Borrowed` for non-JSON lines (no allocation).
+/// The output is designed to feed into `colorize_log_line()` so that
+/// the extracted timestamp gets muted color and the level gets keyword color.
+pub fn format_json_line(line: &str) -> Cow<'_, str> {
+    let Some((ts_prefix, obj)) = parse_json_object(line) else {
+        return Cow::Borrowed(line);
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut used_keys: Vec<&str> = Vec::new();
+
+    // 1. Extract timestamp: prefer K8s prefix when present
+    if !ts_prefix.is_empty() {
+        parts.push(ts_prefix.trim_end().to_string());
+        for key in obj.keys() {
+            if TIME_KEYS.contains(&key.to_lowercase().as_str()) {
+                used_keys.push(key.as_str());
+            }
+        }
+    } else {
+        for &target in TIME_KEYS {
+            if let Some((key, val)) = obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(target))
+                && let Some(s) = val.as_str()
+                && !s.is_empty()
+            {
+                parts.push(s.to_string());
+                used_keys.push(key.as_str());
+                break;
+            }
+        }
+    }
+
+    // 2. Extract level
+    for &target in LEVEL_KEYS {
+        if let Some((key, val)) = obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(target))
+            && let Some(s) = val.as_str()
+            && !s.is_empty()
+        {
+            parts.push(format!("[{}]", s.to_uppercase()));
+            used_keys.push(key.as_str());
+            break;
+        }
+    }
+
+    // 3. Extract message
+    for &target in MSG_KEYS {
+        if let Some((key, val)) = obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(target))
+            && let Some(s) = val.as_str()
+            && !s.is_empty()
+        {
+            parts.push(s.to_string());
+            used_keys.push(key.as_str());
+            break;
+        }
+    }
+
+    // 4. Remaining fields as key=value
+    for (key, val) in &obj {
+        if used_keys.contains(&key.as_str()) {
+            continue;
+        }
+        match val {
+            Value::Null => continue,
+            Value::String(s) if s.is_empty() => continue,
+            Value::String(s) => parts.push(format!("{key}={s}")),
+            Value::Number(n) => parts.push(format!("{key}={n}")),
+            Value::Bool(b) => parts.push(format!("{key}={b}")),
+            _ => parts.push(format!("{key}={val}")),
+        }
+    }
+
+    Cow::Owned(parts.join(" "))
 }
 
 // ---------------------------------------------------------------------------
@@ -252,5 +330,120 @@ mod tests {
         assert_eq!(detect_log_level("INFO starting up"), Some(LogLevel::Info));
         assert_eq!(detect_log_level("TRACE sql query"), Some(LogLevel::Trace));
         assert_eq!(detect_log_level("no level here"), None);
+    }
+
+    // -- format_json_line ---------------------------------------------------
+
+    #[test]
+    fn test_json_non_json_passthrough() {
+        let line = "plain log line";
+        let result = format_json_line(line);
+        assert!(matches!(result, Cow::Borrowed(_)));
+        assert_eq!(result.as_ref(), "plain log line");
+    }
+
+    #[test]
+    fn test_json_invalid_json_passthrough() {
+        let line = "{not valid json at all";
+        let result = format_json_line(line);
+        assert!(matches!(result, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn test_json_array_passthrough() {
+        let line = r#"[1, 2, 3]"#;
+        let result = format_json_line(line);
+        assert!(matches!(result, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn test_json_extracts_time_field() {
+        let line = r#"{"time":"2026-02-24T16:36:51.600Z","method":"GET","uri":"/metrics"}"#;
+        let result = format_json_line(line);
+        assert!(result.starts_with("2026-02-24T16:36:51.600Z"));
+        assert!(result.contains("method=GET"));
+        assert!(result.contains("uri=/metrics"));
+        assert!(!result.contains("time="));
+    }
+
+    #[test]
+    fn test_json_extracts_timestamp_field() {
+        let line = r#"{"timestamp":"2026-01-01T00:00:00Z","msg":"hello"}"#;
+        let result = format_json_line(line);
+        assert!(result.starts_with("2026-01-01T00:00:00Z"));
+        assert!(result.contains("hello"));
+        assert!(!result.contains("timestamp="));
+        assert!(!result.contains("msg="));
+    }
+
+    #[test]
+    fn test_json_extracts_level_as_bracket() {
+        let line = r#"{"level":"error","msg":"something broke"}"#;
+        let result = format_json_line(line);
+        assert!(result.contains("[ERROR]"));
+        assert!(result.contains("something broke"));
+        assert!(!result.contains("level="));
+    }
+
+    #[test]
+    fn test_json_extracts_severity() {
+        let line = r#"{"severity":"warn","message":"disk full"}"#;
+        let result = format_json_line(line);
+        assert!(result.contains("[WARN]"));
+        assert!(result.contains("disk full"));
+    }
+
+    #[test]
+    fn test_json_skips_empty_strings_and_null() {
+        let line = r#"{"time":"2026-01-01T00:00:00Z","error":"","extra":null,"status":200}"#;
+        let result = format_json_line(line);
+        assert!(!result.contains("error="));
+        assert!(!result.contains("extra="));
+        assert!(result.contains("status=200"));
+    }
+
+    #[test]
+    fn test_json_formats_booleans() {
+        let line = r#"{"ok":true,"retry":false}"#;
+        let result = format_json_line(line);
+        assert!(result.contains("ok=true"));
+        assert!(result.contains("retry=false"));
+    }
+
+    #[test]
+    fn test_json_full_http_access_log() {
+        let line = r#"{"time":"2026-02-24T16:36:51.600Z","id":"abc-123","remote_ip":"10.0.0.1","method":"GET","uri":"/health","status":200,"error":"","latency_human":"1.5ms","bytes_in":0,"bytes_out":19}"#;
+        let result = format_json_line(line);
+        assert!(result.starts_with("2026-02-24T16:36:51.600Z"));
+        assert!(result.contains("method=GET"));
+        assert!(result.contains("uri=/health"));
+        assert!(result.contains("status=200"));
+        assert!(result.contains("latency_human=1.5ms"));
+        assert!(!result.contains("error="));
+    }
+
+    #[test]
+    fn test_json_timestamp_feeds_regex() {
+        let line = r#"{"time":"2026-02-24T16:36:51.600Z","status":200}"#;
+        let result = format_json_line(line);
+        assert!(TIMESTAMP_RE.is_match(result.as_ref()));
+    }
+
+    #[test]
+    fn test_json_with_k8s_timestamp_prefix() {
+        let line = r#"2026-02-24T16:36:51.600Z {"time":"2026-02-24T16:36:51.600Z","level":"error","msg":"fail","status":500}"#;
+        let result = format_json_line(line);
+        assert!(result.starts_with("2026-02-24T16:36:51.600Z"));
+        assert!(result.contains("[ERROR]"));
+        assert!(result.contains("fail"));
+        assert!(result.contains("status=500"));
+        assert!(!result.contains("time="));
+    }
+
+    #[test]
+    fn test_json_with_k8s_prefix_non_json_remainder() {
+        let line = "2026-02-24T16:36:51.600Z plain text log line";
+        let result = format_json_line(line);
+        assert_eq!(result.as_ref(), line);
     }
 }

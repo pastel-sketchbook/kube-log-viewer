@@ -4,7 +4,7 @@ use tracing::{debug, info, instrument};
 
 /// Load the list of contexts and the current context from `~/.kube/config`.
 #[instrument]
-pub fn load_contexts() -> Result<(Vec<String>, String)> {
+pub(crate) fn load_contexts() -> Result<(Vec<String>, String)> {
     let kubeconfig =
         Kubeconfig::read().context("failed to read kubeconfig -- is ~/.kube/config present?")?;
 

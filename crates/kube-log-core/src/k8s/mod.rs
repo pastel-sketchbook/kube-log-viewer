@@ -1,7 +1,7 @@
-pub mod contexts;
-pub mod logs;
-pub mod namespaces;
-pub mod pods;
+mod contexts;
+mod logs;
+mod namespaces;
+mod pods;
 
 use std::collections::HashMap;
 
@@ -20,7 +20,7 @@ use crate::cluster::{
 ///
 /// If `context` is `None`, the default kubeconfig context is used.
 #[instrument(skip_all, fields(context))]
-pub async fn create_client(context: Option<&str>) -> Result<Client> {
+pub(crate) async fn create_client(context: Option<&str>) -> Result<Client> {
     debug!(
         context = context.unwrap_or("<default>"),
         "creating k8s client"

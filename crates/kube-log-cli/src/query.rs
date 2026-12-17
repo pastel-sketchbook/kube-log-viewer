@@ -62,9 +62,15 @@ impl<'a> LogQueryRunner<'a> {
     }
 
     /// Execute the `logs` subcommand: fetch → classify → filter → reduce → export.
+    ///
+    /// Accepts explicit `now` (wall clock for deterministic time-range cutoffs)
+    /// and `cancel_rx` (cooperative cancellation for `--follow` mode) so query
+    /// orchestration stays decoupled from OS signals and ambient system time.
     pub async fn execute_logs<W: Write, E: Write>(
         &self,
         args: LogsArgs,
+        now: Timestamp,
+        cancel_rx: watch::Receiver<bool>,
         writer: &mut W,
         err_writer: &mut E,
     ) -> Result<()> {
@@ -109,6 +115,8 @@ impl<'a> LogQueryRunner<'a> {
                     &filter_config,
                     &pod_names,
                     &all_pods,
+                    now,
+                    cancel_rx,
                     writer,
                     err_writer,
                 )
@@ -166,7 +174,7 @@ impl<'a> LogQueryRunner<'a> {
 
                 let mut line_count: u64 = 0;
                 let max_lines = args.effective_max_lines();
-                let cutoff = time_range.map(|dur| Timestamp::now() - dur);
+                let cutoff = time_range.map(|dur| now - dur);
 
                 while let Some(item) = stream.next().await {
                     match item {
@@ -230,7 +238,7 @@ impl<'a> LogQueryRunner<'a> {
         Ok(())
     }
 
-    /// Stream logs continuously in JSON-lines format.
+    /// Stream logs continuously in JSON-lines format until EOF or `cancel_rx` triggers.
     #[allow(clippy::too_many_arguments)]
     async fn execute_logs_follow<W: Write, E: Write>(
         &self,
@@ -240,6 +248,8 @@ impl<'a> LogQueryRunner<'a> {
         filter_config: &FilterConfig,
         pod_names: &[String],
         all_pods: &[PodInfo],
+        now: Timestamp,
+        mut cancel_rx: watch::Receiver<bool>,
         writer: &mut W,
         err_writer: &mut E,
     ) -> Result<()> {
@@ -253,7 +263,7 @@ impl<'a> LogQueryRunner<'a> {
         let mut classifier = Classifier::new();
         let search = args.search.as_deref();
         let time_range = args.parse_time_range()?;
-        let cutoff = time_range.map(|dur| Timestamp::now() - dur);
+        let cutoff = time_range.map(|dur| now - dur);
 
         let pod_info = all_pods.iter().find(|p| p.name == *pod_name);
         let containers = select_app_containers(args.container.as_deref(), pod_info);
@@ -280,7 +290,6 @@ impl<'a> LogQueryRunner<'a> {
             time_range.map(|dur| dur.as_secs()),
         );
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
         let mut stream = self
             .gateway
             .stream_logs(
@@ -288,47 +297,52 @@ impl<'a> LogQueryRunner<'a> {
                 namespace,
                 pod_name,
                 container,
-                cancel_rx,
+                cancel_rx.clone(),
                 &follow_config,
             )
             .await
             .with_context(|| format!("failed to start log stream for pod '{pod_name}'"))?;
 
-        // Install ctrl-c handler to cancel the stream gracefully.
-        let cancel_tx_clone = cancel_tx.clone();
-        let ctrl_c_task = tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                let _ = cancel_tx_clone.send(true);
-            }
-        });
-
-        while let Some(item) = stream.next().await {
-            match item {
-                LogStreamItem::Line(text) => {
-                    if !matches_search(&text, search) {
-                        continue;
+        loop {
+            // Cancellation safety: both `stream.next()` and `cancel_rx.changed()`
+            // can be dropped safely without losing state.
+            tokio::select! {
+                biased;
+                changed = cancel_rx.changed() => {
+                    if changed.is_err() || *cancel_rx.borrow() {
+                        break;
                     }
-
-                    let classified = classifier.classify(&text, pod_name, container);
-                    if !matches_time_cutoff(classified.timestamp, cutoff) {
-                        continue;
-                    }
-
-                    if !filter_config.should_include(&classified.class) {
-                        continue;
-                    }
-
-                    render::write_classified_jsonl(writer, &classified)?;
                 }
-                LogStreamItem::Error(e) => {
-                    tracing::warn!(pod = pod_name, error = %e, "log stream error");
-                    render::write_stream_error_jsonl(writer, pod_name, &e)?;
+                maybe_item = stream.next() => {
+                    let Some(item) = maybe_item else {
+                        break;
+                    };
+                    match item {
+                        LogStreamItem::Line(text) => {
+                            if !matches_search(&text, search) {
+                                continue;
+                            }
+
+                            let classified = classifier.classify(&text, pod_name, container);
+                            if !matches_time_cutoff(classified.timestamp, cutoff) {
+                                continue;
+                            }
+
+                            if !filter_config.should_include(&classified.class) {
+                                continue;
+                            }
+
+                            render::write_classified_jsonl(writer, &classified)?;
+                        }
+                        LogStreamItem::Error(e) => {
+                            tracing::warn!(pod = pod_name, error = %e, "log stream error");
+                            render::write_stream_error_jsonl(writer, pod_name, &e)?;
+                        }
+                    }
                 }
             }
         }
 
-        let _ = cancel_tx.send(true);
-        ctrl_c_task.abort();
         Ok(())
     }
 
@@ -505,6 +519,17 @@ mod tests {
         }
     }
 
+    fn fixed_now() -> Timestamp {
+        "2026-03-06T10:15:00Z"
+            .parse::<Timestamp>()
+            .expect("valid test timestamp")
+    }
+
+    fn no_cancel() -> watch::Receiver<bool> {
+        let (_tx, rx) = watch::channel(false);
+        rx
+    }
+
     #[tokio::test]
     async fn batch_query_skips_sidecars_populates_summary_and_hint() {
         let mut gw = FakeClusterGateway::new();
@@ -533,7 +558,13 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
         runner
-            .execute_logs(default_logs_args(), &mut out, &mut err)
+            .execute_logs(
+                default_logs_args(),
+                fixed_now(),
+                no_cancel(),
+                &mut out,
+                &mut err,
+            )
             .await
             .expect("batch query succeeds");
 
@@ -585,6 +616,8 @@ mod tests {
                     all: true,
                     ..default_logs_args()
                 },
+                fixed_now(),
+                no_cancel(),
                 &mut out,
                 &mut err,
             )
@@ -595,6 +628,55 @@ mod tests {
         assert_eq!(parsed["summary"]["suppressed_lines"], 0);
         assert_eq!(parsed["lines"].as_array().expect("lines").len(), 1);
         assert!(parsed["_hint"].as_str().expect("hint").contains("All mode"));
+    }
+
+    #[tokio::test]
+    async fn batch_query_time_range_filters_deterministically_against_injected_clock() {
+        let mut gw = FakeClusterGateway::new();
+        gw.pods_by_ns.insert(
+            "payments".into(),
+            vec![PodInfo {
+                name: "api-1".into(),
+                status: "Running".into(),
+                ready: "1/1".into(),
+                restarts: 0,
+                containers: vec!["api".into()],
+            }],
+        );
+        gw.logs_by_target.insert(
+            ("api-1".into(), Some("api".into())),
+            vec![
+                LogStreamItem::Line("2026-03-06T10:00:00Z ERROR old failure".into()),
+                LogStreamItem::Line("2026-03-06T10:14:00Z ERROR recent failure".into()),
+            ],
+        );
+
+        let runner = LogQueryRunner::new(&gw);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        runner
+            .execute_logs(
+                LogsArgs {
+                    time_range: Some("10m".into()),
+                    ..default_logs_args()
+                },
+                fixed_now(),
+                no_cancel(),
+                &mut out,
+                &mut err,
+            )
+            .await
+            .expect("time-range query succeeds");
+
+        let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
+        assert_eq!(parsed["summary"]["total_lines"], 1);
+        assert_eq!(parsed["lines"].as_array().expect("lines").len(), 1);
+        assert!(
+            parsed["lines"][0]["raw"]
+                .as_str()
+                .expect("raw")
+                .contains("recent failure")
+        );
     }
 
     #[tokio::test]
@@ -610,6 +692,8 @@ mod tests {
                     namespace: Some("pay".into()),
                     ..default_logs_args()
                 },
+                fixed_now(),
+                no_cancel(),
                 &mut out,
                 &mut err,
             )
@@ -646,6 +730,7 @@ mod tests {
         let runner = LogQueryRunner::new(&gw);
         let mut out = Vec::new();
         let mut err = Vec::new();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
         runner
             .execute_logs(
                 LogsArgs {
@@ -653,6 +738,8 @@ mod tests {
                     pod: vec!["web-1".into()],
                     ..default_logs_args()
                 },
+                fixed_now(),
+                cancel_rx,
                 &mut out,
                 &mut err,
             )
@@ -678,6 +765,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn follow_mode_stops_cleanly_on_injected_cancellation() {
+        struct LiveFollowGateway {
+            hold_tx: Mutex<Option<mpsc::UnboundedSender<LogStreamItem>>>,
+        }
+
+        impl ClusterGateway for LiveFollowGateway {
+            fn load_contexts(&self) -> Result<(Vec<String>, String)> {
+                Ok((vec!["aks-dev".into()], "aks-dev".into()))
+            }
+
+            fn list_namespaces<'a>(
+                &'a self,
+                _context: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<String>>> {
+                Box::pin(async { Ok(vec!["payments".into()]) })
+            }
+
+            fn list_pods<'a>(
+                &'a self,
+                _context: &'a str,
+                _namespace: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<PodInfo>>> {
+                Box::pin(async {
+                    Ok(vec![PodInfo {
+                        name: "web-1".into(),
+                        status: "Running".into(),
+                        ready: "1/1".into(),
+                        restarts: 0,
+                        containers: vec!["web".into()],
+                    }])
+                })
+            }
+
+            fn watch_pods<'a>(
+                &'a self,
+                _context: &'a str,
+                _namespace: &'a str,
+                _cancel_rx: watch::Receiver<bool>,
+            ) -> BoxFuture<'a, Result<UnboundedReceiverStream<PodWatchItem>>> {
+                let (_tx, rx) = mpsc::unbounded_channel();
+                Box::pin(async move { Ok(UnboundedReceiverStream::new(rx)) })
+            }
+
+            fn stream_logs<'a>(
+                &'a self,
+                _context: &'a str,
+                _namespace: &'a str,
+                _pod_name: &'a str,
+                _container: Option<&'a str>,
+                _cancel_rx: watch::Receiver<bool>,
+                _config: &'a LogStreamConfig,
+            ) -> BoxFuture<'a, Result<UnboundedReceiverStream<LogStreamItem>>> {
+                let (tx, rx) = mpsc::unbounded_channel();
+                let _ = tx.send(LogStreamItem::Line(
+                    "2026-03-06T10:14:00Z ERROR before cancel".into(),
+                ));
+                // Keep sender alive so stream never reaches EOF on its own.
+                *self.hold_tx.lock().expect("lock") = Some(tx);
+                Box::pin(async move { Ok(UnboundedReceiverStream::new(rx)) })
+            }
+        }
+
+        let gw = LiveFollowGateway {
+            hold_tx: Mutex::new(None),
+        };
+        let runner = LogQueryRunner::new(&gw);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            let _ = cancel_tx.send(true);
+        });
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        runner
+            .execute_logs(
+                LogsArgs {
+                    follow: true,
+                    pod: vec!["web-1".into()],
+                    ..default_logs_args()
+                },
+                fixed_now(),
+                cancel_rx,
+                &mut out,
+                &mut err,
+            )
+            .await
+            .expect("follow returns cleanly on cancel");
+
+        let out_str = String::from_utf8(out).expect("utf8");
+        assert!(out_str.contains("before cancel"));
+    }
+
+    #[tokio::test]
     async fn follow_mode_rejects_multiple_pods() {
         let gw = FakeClusterGateway::new();
         let runner = LogQueryRunner::new(&gw);
@@ -691,6 +873,8 @@ mod tests {
                     pod: vec!["pod-a".into(), "pod-b".into()],
                     ..default_logs_args()
                 },
+                fixed_now(),
+                no_cancel(),
                 &mut out,
                 &mut err,
             )

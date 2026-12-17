@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "kube-log-cli"
-version = "0.5.12"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "kube-log-core"
-version = "0.5.12"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -1481,23 +1481,19 @@ dependencies = [
 
 [[package]]
 name = "kube-log-tui"
-version = "0.5.12"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "crossterm",
  "dirs",
  "futures",
  "jiff 1.1.1",
- "k8s-openapi",
- "kube",
  "kube-log-core",
  "libc",
  "ratatui",
- "regex",
  "serde",
  "serde_json",
  "tokio",
- "tokio-stream",
  "toml",
  "tracing",
  "tracing-appender",

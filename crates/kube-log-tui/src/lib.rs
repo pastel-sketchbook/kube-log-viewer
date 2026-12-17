@@ -1,7 +1,9 @@
-pub mod azure_auth;
+pub mod auth_policy;
+pub mod az_login;
 pub mod event;
 pub mod log_export;
 pub mod prefs;
 pub mod runtime;
 pub mod session;
+pub mod theme;
 pub mod ui;

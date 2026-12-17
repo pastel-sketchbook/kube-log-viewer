@@ -3,7 +3,6 @@ pub mod logs;
 pub mod pods;
 pub mod popup;
 pub mod statusbar;
-pub mod theme;
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::prelude::*;

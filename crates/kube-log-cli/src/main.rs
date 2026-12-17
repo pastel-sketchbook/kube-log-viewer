@@ -15,7 +15,9 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result};
 use clap::{CommandFactory, Parser};
 use clap_complete::CompleteEnv;
+use jiff::Timestamp;
 use kube_log_core::k8s::KubeClusterGateway;
+use tokio::sync::watch;
 
 mod cli;
 mod complete;
@@ -101,7 +103,27 @@ async fn run(args: cli::Cli) -> Result<()> {
     let mut err = io::stderr();
 
     match args.command.unwrap_or(cli::Command::Logs(args.logs_args)) {
-        cli::Command::Logs(args) => runner.execute_logs(args, &mut out, &mut err).await,
+        cli::Command::Logs(args) => {
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let ctrl_c_task = if args.follow {
+                let tx = cancel_tx.clone();
+                Some(tokio::spawn(async move {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        let _ = tx.send(true);
+                    }
+                }))
+            } else {
+                None
+            };
+            let result = runner
+                .execute_logs(args, Timestamp::now(), cancel_rx, &mut out, &mut err)
+                .await;
+            let _ = cancel_tx.send(true);
+            if let Some(task) = ctrl_c_task {
+                task.abort();
+            }
+            result
+        }
         cli::Command::Pods(args) => runner.execute_pods(args, &mut out).await,
         cli::Command::Contexts => runner.execute_contexts(&mut out).await,
         cli::Command::Namespaces(args) => runner.execute_namespaces(args, &mut out).await,
@@ -149,16 +171,68 @@ mod tests {
         assert_eq!(result, input);
     }
 
-    /// Verify that completing `logs -n <value>` does NOT produce flag
-    /// completions. The dynamic namespace completer may return nothing (no
-    /// cluster), but the engine must NOT fall back to `--pod`, `--follow`,
-    /// etc. This catches the nested-tokio-runtime bug where the completer
-    /// panicked and clap fell through to flags.
+    /// Verify that completing `logs -n <value>` invokes the dynamic namespace
+    /// completer (building its own current-thread Tokio runtime without
+    /// panicking) and does NOT fall back to flag completions like `--pod`.
     #[test]
     fn completion_for_namespace_value_returns_no_flags() {
         use std::ffi::OsString;
-        let mut cmd = cli::Cli::command();
-        let result = clap_complete::engine::complete(
+
+        use clap_complete::engine::ArgValueCompleter;
+        use kube_log_core::cluster::{
+            BoxFuture, ClusterGateway, LogStreamConfig, LogStreamItem, PodInfo, PodWatchItem,
+            UnboundedReceiverStream,
+        };
+
+        struct HermeticGateway;
+        impl ClusterGateway for HermeticGateway {
+            fn load_contexts(&self) -> Result<(Vec<String>, String)> {
+                Ok((vec!["dev".into()], "dev".into()))
+            }
+            fn list_namespaces<'a>(
+                &'a self,
+                _context: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<String>>> {
+                Box::pin(async { Ok(vec!["analytics".into(), "default".into()]) })
+            }
+            fn list_pods<'a>(
+                &'a self,
+                _context: &'a str,
+                _namespace: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<PodInfo>>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn watch_pods<'a>(
+                &'a self,
+                _context: &'a str,
+                _namespace: &'a str,
+                _cancel_rx: watch::Receiver<bool>,
+            ) -> BoxFuture<'a, Result<UnboundedReceiverStream<PodWatchItem>>> {
+                let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                Box::pin(async move { Ok(UnboundedReceiverStream::new(rx)) })
+            }
+            fn stream_logs<'a>(
+                &'a self,
+                _context: &'a str,
+                _namespace: &'a str,
+                _pod_name: &'a str,
+                _container: Option<&'a str>,
+                _cancel_rx: watch::Receiver<bool>,
+                _config: &'a LogStreamConfig,
+            ) -> BoxFuture<'a, Result<UnboundedReceiverStream<LogStreamItem>>> {
+                let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                Box::pin(async move { Ok(UnboundedReceiverStream::new(rx)) })
+            }
+        }
+
+        let mut cmd = cli::Cli::command().mut_subcommand("logs", |sub| {
+            sub.mut_arg("namespace", |arg| {
+                arg.add(ArgValueCompleter::new(|cur: &std::ffi::OsStr| {
+                    complete::namespace_completer_with_gateway(&HermeticGateway, &[], cur)
+                }))
+            })
+        });
+        let completions = clap_complete::engine::complete(
             &mut cmd,
             vec![
                 OsString::from("kube-log"),
@@ -168,16 +242,13 @@ mod tests {
             ],
             3, // completing the 4th token ("an")
             None,
-        );
-        // No completions at all is fine (cluster unreachable).
-        if let Ok(completions) = result {
-            for c in &completions {
-                let val = c.get_value().to_string_lossy();
-                assert!(
-                    !val.starts_with('-'),
-                    "Expected namespace value completions, got flag: {val}"
-                );
-            }
-        }
+        )
+        .expect("completion succeeds");
+
+        let values: Vec<String> = completions
+            .iter()
+            .map(|c| c.get_value().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(values, vec!["analytics"]);
     }
 }

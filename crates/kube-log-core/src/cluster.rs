@@ -9,7 +9,7 @@ use std::pin::Pin;
 
 use anyhow::Result;
 use tokio::sync::watch;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+pub use tokio_stream::wrappers::UnboundedReceiverStream;
 
 /// Object-safe boxed future alias for async [`ClusterGateway`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

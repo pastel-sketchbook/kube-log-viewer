@@ -49,7 +49,7 @@ const PASTEL_LIGHT: [Color; 15] = [
 /// Return true when the theme background is perceptually "light".
 /// Uses the relative-luminance formula (BT.709) on the bg colour;
 /// named colours and `Reset` are assumed dark.
-fn is_light_theme(theme: &crate::ui::theme::Theme) -> bool {
+fn is_light_theme(theme: &crate::theme::Theme) -> bool {
     match theme.bg {
         Color::Rgb(r, g, b) => {
             let lum = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
@@ -62,7 +62,7 @@ fn is_light_theme(theme: &crate::ui::theme::Theme) -> bool {
 /// Build the " kube-log-viewer " title with each letter in a different pastel
 /// colour.  Picks the dark or light palette based on the theme background.
 /// Hyphens are rendered in the theme's muted colour.
-fn pastel_title_spans(theme: &crate::ui::theme::Theme) -> Vec<Span<'static>> {
+fn pastel_title_spans(theme: &crate::theme::Theme) -> Vec<Span<'static>> {
     let palette = if is_light_theme(theme) {
         &PASTEL_LIGHT
     } else {

@@ -7,10 +7,21 @@
 use std::ffi::OsStr;
 
 use clap_complete::engine::CompletionCandidate;
+use kube_log_core::cluster::ClusterGateway;
+use kube_log_core::k8s::KubeClusterGateway;
 
 /// Complete `--context` values from `~/.kube/config` (local file, no network).
 pub fn context_completer(current: &OsStr) -> Vec<CompletionCandidate> {
-    let Ok((contexts, _current)) = kube_log_core::k8s::contexts::load_contexts() else {
+    let gateway = KubeClusterGateway::new();
+    complete_contexts(&gateway, current)
+}
+
+/// Complete context names through the [`ClusterGateway`] port.
+pub fn complete_contexts(
+    gateway: &dyn ClusterGateway,
+    current: &OsStr,
+) -> Vec<CompletionCandidate> {
+    let Ok((contexts, _current)) = gateway.load_contexts() else {
         return vec![];
     };
     let prefix = current.to_string_lossy();
@@ -22,11 +33,19 @@ pub fn context_completer(current: &OsStr) -> Vec<CompletionCandidate> {
 }
 
 /// Complete `--namespace` values by querying the K8s API.
-///
-/// Uses the current kubeconfig context (we don't have access to the
-/// already-parsed `--context` arg from this completer, so we use the default).
 pub fn namespace_completer(current: &OsStr) -> Vec<CompletionCandidate> {
-    // Build a small tokio runtime for the async K8s API call.
+    let gateway = KubeClusterGateway::new();
+    let args: Vec<String> = std::env::args().collect();
+    namespace_completer_with_gateway(&gateway, &args, current)
+}
+
+/// Complete `--namespace` values synchronously on a current-thread Tokio
+/// runtime using an injected [`ClusterGateway`].
+pub fn namespace_completer_with_gateway(
+    gateway: &dyn ClusterGateway,
+    args: &[String],
+    current: &OsStr,
+) -> Vec<CompletionCandidate> {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -34,9 +53,17 @@ pub fn namespace_completer(current: &OsStr) -> Vec<CompletionCandidate> {
         return vec![];
     };
 
-    let context = resolve_context_for_completion();
-    let Ok(namespaces) = rt.block_on(kube_log_core::k8s::namespaces::list_namespaces(&context))
-    else {
+    let context = resolve_context_from_args(gateway, args);
+    rt.block_on(complete_namespaces(gateway, &context, current))
+}
+
+/// Complete namespace names through the [`ClusterGateway`] port.
+pub async fn complete_namespaces(
+    gateway: &dyn ClusterGateway,
+    context: &str,
+    current: &OsStr,
+) -> Vec<CompletionCandidate> {
+    let Ok(namespaces) = gateway.list_namespaces(context).await else {
         return vec![];
     };
 
@@ -66,10 +93,22 @@ pub fn pod_completer(current: &OsStr) -> Vec<CompletionCandidate> {
         return vec![];
     };
 
-    let context = resolve_context_for_completion();
-    let namespace = resolve_namespace_for_completion();
+    let gateway = KubeClusterGateway::new();
+    let args: Vec<String> = std::env::args().collect();
+    let context = resolve_context_from_args(&gateway, &args);
+    let namespace = resolve_namespace_from_args(&args);
 
-    let Ok(pods) = rt.block_on(kube_log_core::k8s::pods::list_pods(&context, &namespace)) else {
+    rt.block_on(complete_pods(&gateway, &context, &namespace, current))
+}
+
+/// Complete pod names through the [`ClusterGateway`] port.
+pub async fn complete_pods(
+    gateway: &dyn ClusterGateway,
+    context: &str,
+    namespace: &str,
+    current: &OsStr,
+) -> Vec<CompletionCandidate> {
+    let Ok(pods) = gateway.list_pods(context, namespace).await else {
         return vec![];
     };
 
@@ -83,37 +122,20 @@ pub fn pod_completer(current: &OsStr) -> Vec<CompletionCandidate> {
         .collect()
 }
 
-/// Resolve the current K8s context from kubeconfig for completion.
-fn resolve_context_for_completion() -> String {
-    // Check if the user already typed --context on the command line.
-    if let Some(ctx) = extract_flag_value_from_args(&["--context"]) {
+/// Resolve the K8s context from already-typed CLI args or kubeconfig via `gateway`.
+fn resolve_context_from_args(gateway: &dyn ClusterGateway, args: &[String]) -> String {
+    if let Some(ctx) = extract_flag_value(args, &["--context"]) {
         return ctx;
     }
-    kube_log_core::k8s::contexts::load_contexts()
+    gateway
+        .load_contexts()
         .map(|(_, current)| current)
         .unwrap_or_default()
 }
 
-/// Resolve the namespace for completion by scanning already-typed args.
-///
-/// Looks for `--namespace <value>`, `--namespace=<value>`, `-n <value>`, or
-/// `-n<value>` (short flag without space) in `std::env::args()`. Falls back
-/// to `"default"` if absent.
-fn resolve_namespace_for_completion() -> String {
-    extract_flag_value_from_args(&["--namespace", "-n"]).unwrap_or_else(|| "default".to_string())
-}
-
-/// Extract the value of a flag from `std::env::args()`.
-///
-/// Supports:
-/// - `--flag value` / `-f value` (space-separated)
-/// - `--flag=value` (equals-separated, long flags only)
-/// - `-fvalue` (short flag without space, only for single-char short flags)
-///
-/// Returns the first match found. `flag_names` should list all aliases
-/// (e.g. `&["--namespace", "-n"]`).
-fn extract_flag_value_from_args(flag_names: &[&str]) -> Option<String> {
-    extract_flag_value(&std::env::args().collect::<Vec<_>>(), flag_names)
+/// Resolve the namespace from already-typed CLI args, falling back to `"default"`.
+fn resolve_namespace_from_args(args: &[String]) -> String {
+    extract_flag_value(args, &["--namespace", "-n"]).unwrap_or_else(|| "default".to_string())
 }
 
 /// Core logic for extracting a flag value from an argument list.
@@ -290,5 +312,130 @@ mod tests {
         let a = args(&["kube-log", "logs", "-n", "--pod", "my-pod"]);
         let result = extract_flag_value(&a, &["--namespace", "-n"]);
         assert_eq!(result, None);
+    }
+
+    // -- ClusterGateway completion contracts (zero kubeconfig/network I/O) ---
+
+    struct CompletionFakeGateway;
+
+    impl ClusterGateway for CompletionFakeGateway {
+        fn load_contexts(&self) -> anyhow::Result<(Vec<String>, String)> {
+            Ok((
+                vec!["aks-dev".into(), "aks-prod".into(), "gke-staging".into()],
+                "aks-dev".into(),
+            ))
+        }
+
+        fn list_namespaces<'a>(
+            &'a self,
+            _context: &'a str,
+        ) -> kube_log_core::cluster::BoxFuture<'a, anyhow::Result<Vec<String>>> {
+            Box::pin(async {
+                Ok(vec![
+                    "default".into(),
+                    "payments".into(),
+                    "payments-staging".into(),
+                ])
+            })
+        }
+
+        fn list_pods<'a>(
+            &'a self,
+            _context: &'a str,
+            namespace: &'a str,
+        ) -> kube_log_core::cluster::BoxFuture<
+            'a,
+            anyhow::Result<Vec<kube_log_core::cluster::PodInfo>>,
+        > {
+            let pods = if namespace == "payments" {
+                vec![
+                    kube_log_core::cluster::PodInfo {
+                        name: "api-1".into(),
+                        status: "Running".into(),
+                        ready: "1/1".into(),
+                        restarts: 2,
+                        containers: vec!["api".into()],
+                    },
+                    kube_log_core::cluster::PodInfo {
+                        name: "worker-1".into(),
+                        status: "Running".into(),
+                        ready: "1/1".into(),
+                        restarts: 0,
+                        containers: vec!["worker".into()],
+                    },
+                ]
+            } else {
+                vec![]
+            };
+            Box::pin(async move { Ok(pods) })
+        }
+
+        fn watch_pods<'a>(
+            &'a self,
+            _context: &'a str,
+            _namespace: &'a str,
+            _cancel_rx: tokio::sync::watch::Receiver<bool>,
+        ) -> kube_log_core::cluster::BoxFuture<
+            'a,
+            anyhow::Result<
+                tokio_stream::wrappers::UnboundedReceiverStream<
+                    kube_log_core::cluster::PodWatchItem,
+                >,
+            >,
+        > {
+            let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            Box::pin(async move { Ok(tokio_stream::wrappers::UnboundedReceiverStream::new(rx)) })
+        }
+
+        fn stream_logs<'a>(
+            &'a self,
+            _context: &'a str,
+            _namespace: &'a str,
+            _pod_name: &'a str,
+            _container: Option<&'a str>,
+            _cancel_rx: tokio::sync::watch::Receiver<bool>,
+            _config: &'a kube_log_core::cluster::LogStreamConfig,
+        ) -> kube_log_core::cluster::BoxFuture<
+            'a,
+            anyhow::Result<
+                tokio_stream::wrappers::UnboundedReceiverStream<
+                    kube_log_core::cluster::LogStreamItem,
+                >,
+            >,
+        > {
+            let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            Box::pin(async move { Ok(tokio_stream::wrappers::UnboundedReceiverStream::new(rx)) })
+        }
+    }
+
+    #[test]
+    fn complete_contexts_filters_through_cluster_gateway() {
+        let gw = CompletionFakeGateway;
+        let matches = complete_contexts(&gw, OsStr::new("aks-"));
+        assert_eq!(candidate_values(&matches), vec!["aks-dev", "aks-prod"]);
+
+        assert_eq!(
+            resolve_context_from_args(&gw, &args(&["kube-log", "logs"])),
+            "aks-dev"
+        );
+        assert_eq!(
+            resolve_context_from_args(&gw, &args(&["kube-log", "--context", "aks-prod"])),
+            "aks-prod"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_namespaces_and_pods_through_cluster_gateway() {
+        let gw = CompletionFakeGateway;
+
+        let ns = complete_namespaces(&gw, "aks-dev", OsStr::new("pay")).await;
+        assert_eq!(candidate_values(&ns), vec!["payments", "payments-staging"]);
+
+        let pods = complete_pods(&gw, "aks-dev", "payments", OsStr::new("api")).await;
+        assert_eq!(candidate_values(&pods), vec!["api-1"]);
+        assert_eq!(
+            pods[0].get_help().map(|h| h.to_string()),
+            Some("Running (2 restarts)".to_string())
+        );
     }
 }

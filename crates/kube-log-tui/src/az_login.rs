@@ -1,26 +1,9 @@
-//! Azure / Entra ID authentication error detection and interactive `az login`
-//! recovery isolated behind a dedicated boundary module.
+//! Interactive `az login` subprocess runner used by [`crate::runtime::TuiRuntime`].
 
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info};
 
 use crate::event::AppEvent;
-
-/// Check whether a Kubernetes or Azure error message indicates expired or
-/// missing credentials.
-pub fn is_auth_error(raw: &str) -> bool {
-    let lower = raw.to_lowercase();
-
-    // Azure AD / Entra ID token errors
-    lower.contains("aadsts")
-        || lower.contains("az login")
-        || lower.contains("kubelogin")
-        || lower.contains("interactive_browser")
-        || (lower.contains("token") && lower.contains("expir"))
-        // HTTP 401 from API server
-        || lower.contains("unauthorized")
-        || (lower.contains("401") && (lower.contains("auth") || lower.contains("credential")))
-}
 
 /// Spawn `az login` in the background and report completion via
 /// [`AppEvent::AzLoginCompleted`].
@@ -73,26 +56,4 @@ pub fn spawn_az_login(tx: mpsc::UnboundedSender<AppEvent>) -> watch::Sender<bool
     });
 
     cancel_tx
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detects_azure_and_unauthorized_errors() {
-        assert!(is_auth_error("AADSTS700082: refresh token expired"));
-        assert!(is_auth_error("Please run `az login` to setup account"));
-        assert!(is_auth_error("kubelogin failed to acquire token"));
-        assert!(is_auth_error("HTTP 401 Unauthorized"));
-        assert!(is_auth_error("401 invalid credential"));
-        assert!(is_auth_error("token has expired"));
-    }
-
-    #[test]
-    fn ignores_non_auth_errors() {
-        assert!(!is_auth_error("connection refused"));
-        assert!(!is_auth_error("pod not found (404)"));
-        assert!(!is_auth_error("context deadline exceeded"));
-    }
 }
